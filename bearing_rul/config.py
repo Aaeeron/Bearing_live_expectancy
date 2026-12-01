@@ -46,6 +46,10 @@ FALLBACK_FRACTION = 0.70  # onset used when none is detected
 # Raw folder for each test set, and the train/valid/test split
 SET_FOLDERS = {"Set_1": "1st_test", "Set_2": "2nd_test", "Set_3": "3rd_test"}
 SPLITS = {"Set_1": "train", "Set_2": "valid", "Set_3": "test"}
+# Tests the feature model leaves out unless told otherwise. Set_3 doesn't match its documentation (4,448 files
+# documented, 6,324 in the archive; no fault signature in the documented part), and training on it made the
+# Set_1 predictions 0.06-0.10 worse in leave-one-test-out (EXPERIMENTS.md, 2026-12-02).
+EXCLUDED_SETS = ("Set_3",)
 
 # Channel index -> bearing number
 BEARING_MAP = {

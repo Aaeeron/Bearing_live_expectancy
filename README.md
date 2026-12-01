@@ -19,7 +19,7 @@ python scripts/colab_rebuild_dataset.py --name rul_features_v2 --no-images --no-
 
 With the features-only folder downloaded to `data/rul_features_v2`:
 ```bash
-uv run python train_features.py --holdout all   # leave one test out, three times; about 20 s
+uv run python train_features.py --holdout all   # leave one test out; Set_3 is left out by default (see CLAUDE.md)
 ```
 
 `IMS.ipynb` is the original exploration notebook. `CLAUDE.md` describes the full Colab workflow.

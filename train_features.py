@@ -5,8 +5,8 @@ label and evaluation ideas before spending GPU time on the CNN. The data
 folder comes from a features-only build (make_dataset.py --no-images); on
 Colab, scripts/colab_rebuild_dataset.py --no-images --no-drive makes one.
 
-    python train_features.py                 # train on Set_1, report Set_2 (valid) and Set_3 (test)
-    python train_features.py --holdout all   # leave one test out: train on two sets, test on the third
+    python train_features.py --holdout all   # leave one test out (Set_3 is excluded by default)
+    python train_features.py --holdout all --exclude-sets   # all three tests, Set_3 included
     python train_features.py --smoke         # synthetic data, a few seconds
 
 A run writes metrics.json, predictions.csv and predictions.png (true and
@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from bearing_rul.config import BASELINE_FILES, BASELINE_START, SPLITS
+from bearing_rul.config import BASELINE_FILES, BASELINE_START, EXCLUDED_SETS, SPLITS
 
 SETS = tuple(SPLITS)
 
@@ -35,8 +35,9 @@ def parse_args(argv=None):
     parser.add_argument("--holdout", default="split", choices=["split", *SETS, "all"],
                         help="split: train on Set_1, evaluate Set_2 and Set_3. Set_N: train on the other two "
                              "sets, evaluate Set_N. all: each set in turn")
-    parser.add_argument("--exclude-sets", nargs="+", default=[], choices=SETS, metavar="SET",
-                        help="leave these tests out of training and evaluation, e.g. Set_3 (see RESEARCH.md 1.3)")
+    parser.add_argument("--exclude-sets", nargs="*", default=list(EXCLUDED_SETS), choices=SETS, metavar="SET",
+                        help="leave these tests out of training and evaluation (default: %(default)s, see "
+                             "config.EXCLUDED_SETS); pass the flag with no names to use all tests")
     parser.add_argument("--window", type=int, default=10, help="trailing median over this many files (1 = off)")
     parser.add_argument("--degrading-weight", default="1",
                         help="weight of each degrading training row, or 'balanced' (degrading rows carry half the weight)")

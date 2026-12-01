@@ -20,7 +20,7 @@ Most of this comes from Gousseau, Antoni et al. [1], who analysed the IMS signal
 
 So compute the features on harmonics 2–6 (with sidebands for the inner race), in two or three bands up to 10 kHz [12]. Alternatively, pick the band per channel with the fast kurtogram [13]. Cepstrum pre-whitening removes discrete tones such as shaft harmonics before demodulation and was tested on IMS [14].
 
-*Done 2026-12-01 (dataset v2):* harmonics 2–4 of BPFO, 1–4 of BPFI and of twice the ball spin frequency, in three bands (1–4, 4–7, 7–10 kHz). The model sees each defect's strongest band. Kurtogram band selection and pre-whitening are still open.
+*Done 2026-12-01 (dataset v2):* harmonics 2–4 of BPFO, 1–4 of BPFI and of twice the ball spin frequency, in three bands (1–4, 4–7, 7–10 kHz). The model sees each defect's strongest band. The fault types now separate (Set_1 B3's inner-race feature rises 2.5 dB in the degrading phase instead of 0.5, B4's ball feature 2.2 dB instead of 0.5), but RUL accuracy didn't change: leave-one-test-out without Set_3 scores 0.168 against v1's 0.165. With a 6 dB threshold the envelope catches Set_2 B1 at day 3.7, close to [1]'s 3.5 days, but Set_1's faults only after their RMS onset, while [1] saw them from day 18 to 29 with spectral coherence. Kurtogram band selection, pre-whitening and spectral coherence are still open.
 
 **1.3 Set_3 doesn't match its documentation.**
 - **File count:** the documentation describes 4,448 files over 31 days 10 h. Our copy of NASA's archive (folder `4th_test`) has 6,324 files over 44.7 days.
@@ -31,6 +31,8 @@ So compute the features on harmonics 2–6 (with sidebands for the inner race), 
 
 Our test set is therefore the least certain of the three tests. Don't let Set_3 alone decide anything; report leave-one-test-out with and without it.
 
+*Checked 2026-12-02:* `train_features.py --exclude-sets Set_3` leaves it out. With Set_3 left out of training, the Set_1 fold's degrading MAE improves from 0.269 to 0.208 (v1 features) and from 0.318 to 0.218 (v2). Weighting each training test equally doesn't help (0.363), so the problem is Set_3's content, not its size, which points at 1.5. Set_3 is now left out by default (`config.EXCLUDED_SETS`).
+
 **1.4 Set_1 has 24 recording gaps longer than half an hour.** Its 2,156 files span 34.5 days of wall-clock time. The longest gap, 148 h, comes right before file 156, and all four bearings come back 1.2–1.6 dB louder. That is the level step our baseline window starts after: a restart, not wear. Labels are linear in file index, which equals running time only if the rig stopped during the gaps, and nobody knows whether it did. Try labels on wall-clock time as well, and consider re-baselining after long gaps.
 
 **1.5 Every sensor sees every fault.** [1] reports that Set_2's outer-race fault appears on all four accelerometers at the same time with nearly identical spectra, and that Set_1's faults are visible from sensors on the other bearings. Our features agree: on bearings that never failed, the 99th percentile of `env_bpfo_db` is about 13 dB above their baseline in Set_2 and Set_3. The "healthy, RUL 1.0" labels on those neighbours contradict their inputs. Three ways out:
@@ -39,6 +41,8 @@ Our test set is therefore the least certain of the three tests. Don't let Set_3 
 - **(c) Drop late neighbour rows:** leave the neighbours' late rows out of training.
 
 (a) is the quickest to try.
+
+*Tried (a) 2026-12-02 (`--target machine`):* worse. The leave-one-test-out mean went from 0.220 to 0.253 with Set_3 and from 0.168 to 0.343 without. Set_2 doubles its error, and there are more false alarms before the onset. The neighbours mostly pick up the fault weakly, so labelling them degrading from the test's onset asks for RUL from features that barely move. (b) is still open.
 
 ## 2. Model changes, ranked
 
