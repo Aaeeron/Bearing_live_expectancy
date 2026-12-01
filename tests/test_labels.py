@@ -89,3 +89,13 @@ def test_only_failing_bearings_get_declining_labels():
     failing_rul = [r["normalized_rul"] for r in records if r["bearing_id"] == 1]
     assert failing_rul[0] == 1.0 and failing_rul[-1] == 0.0
     assert all(r["normalized_rul"] == 1.0 for r in records if r["bearing_id"] == 2)
+
+
+def test_machine_level_labels_give_every_channel_the_tests_rul():
+    from bearing_rul.labels import machine_level_labels
+
+    labelled, _ = label_records(_failing_and_healthy_frame(), log=lambda *_: None)
+    machine = machine_level_labels(labelled)
+    by_bearing = machine.pivot(index="file_index", columns="bearing_id", values="normalized_rul")
+    assert np.allclose(by_bearing[1], by_bearing[2])  # the healthy neighbour now shares the test's RUL
+    assert by_bearing[2].iloc[-1] == 0.0 and (machine["bearing_rul"][machine["bearing_id"] == 2] == 1.0).all()

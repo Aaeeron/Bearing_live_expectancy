@@ -40,6 +40,8 @@ def parse_args(argv=None):
     parser.add_argument("--window", type=int, default=10, help="trailing median over this many files (1 = off)")
     parser.add_argument("--degrading-weight", default="1",
                         help="weight of each degrading training row, or 'balanced' (degrading rows carry half the weight)")
+    parser.add_argument("--target", choices=["bearing", "machine"], default="bearing",
+                        help="machine: every channel of a test gets the test's RUL (RESEARCH.md 1.5)")
     parser.add_argument("--balance-tests", action="store_true",
                         help="weight training rows so every test counts the same (Set_3 has 10x Set_2's rows)")
     parser.add_argument("--monotonic", action=argparse.BooleanOptionalAction, default=False,
@@ -179,6 +181,10 @@ def main(argv=None):
 
     table = load_table(args.data_dir)
     table = table[~table["dataset"].isin(args.exclude_sets)]
+    if args.target == "machine":
+        from bearing_rul.labels import machine_level_labels
+
+        table = machine_level_labels(table)
     psd_db = np.load(Path(args.data_dir) / "psd_db.npy")
     rows, features = relative_features(table, psd_db, args.baseline_start, args.baseline_files, args.window,
                                        relative=not args.absolute)
@@ -198,6 +204,10 @@ def main(argv=None):
                 evaluated = rows[mask]
                 predicted = pd.Series(np.clip(model.predict(features[mask]), 0.0, 1.0), index=evaluated.index)
                 results[name] = {"trained_on": trained_on, **summarize(evaluate(evaluated, predicted, constant))}
+                # Same rows as a bearing-level run's degrading MAE: the failing bearings' channels after onset
+                own = evaluated["is_failing"].astype(bool) & (evaluated["health_state"] == "degrading")
+                results[name]["degrading_mae_failing_bearings"] = (
+                    float((evaluated.loc[own, "target"] - predicted[own]).abs().mean()) if own.any() else None)
                 outputs.append(evaluated.assign(predicted=predicted, evaluated_on=name))
 
     predictions = pd.concat(outputs)

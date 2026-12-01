@@ -161,3 +161,28 @@ def label_records(frame, log=print):
     reference = np.array([baseline[(d, int(b))] for d, b in zip(labelled["dataset"], labelled["bearing_id"])])
     labelled["sensor_dropout"] = labelled["rms"].to_numpy() < DROPOUT_FRACTION * reference
     return labelled, onsets
+
+
+def machine_level_labels(frame):
+    """Give every channel of a test the test's RUL instead of its own bearing's.
+
+    The sensors can't tell which bearing is failing: near the end of each test
+    the neighbours pick up the failing bearing's vibration (Gousseau et al.
+    2016), yet bearing-level labels call them healthy. Here the test's onset is
+    its first failing bearing's onset, and every channel's RUL is 1.0 until
+    then and falls linearly to 0.0 at the test's last file. The bearing-level
+    columns are kept as bearing_rul and bearing_health_state.
+    """
+    frame = frame.copy()
+    frame["bearing_rul"] = frame["normalized_rul"]
+    frame["bearing_health_state"] = frame["health_state"]
+    onsets = frame.loc[frame["health_state"] == "degrading"].groupby("dataset")["file_index"].min()
+    for dataset, rows in frame.groupby("dataset"):
+        n_files = int(rows["number_of_files"].iloc[0])
+        if dataset not in onsets:
+            continue
+        curve = rul_from_onset(n_files, int(onsets[dataset]))
+        frame.loc[rows.index, "normalized_rul"] = curve[rows["file_index"].to_numpy()]
+        frame.loc[rows.index, "health_state"] = np.where(rows["file_index"] >= onsets[dataset], "degrading",
+                                                         "healthy_phase")
+    return frame
