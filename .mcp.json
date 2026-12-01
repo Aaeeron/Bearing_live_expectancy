@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "colab": {
+      "command": "${HOME}/.local/bin/uvx",
+      "args": ["git+https://github.com/googlecolab/colab-mcp"]
+    }
+  }
+}

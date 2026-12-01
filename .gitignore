@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+
+# Training runs and data never go into git
+runs/
+data/
+*.keras

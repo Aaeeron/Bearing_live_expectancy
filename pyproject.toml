@@ -1,0 +1,21 @@
+[project]
+name = "bearing-rul"
+version = "0.1.0"
+description = "Remaining-useful-life prediction on the IMS bearing run-to-failure dataset"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "scipy",
+    "tensorflow>=2.16",
+    "tqdm",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
