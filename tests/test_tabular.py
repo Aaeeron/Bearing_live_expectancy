@@ -1,12 +1,13 @@
 import numpy as np
 import pandas as pd
 
+from bearing_rul.config import FS
 from bearing_rul.features import psd_frequencies, welch_psd_db
-from bearing_rul.tabular import band_names, band_powers_db, relative_features
+from bearing_rul.tabular import ENVELOPE_COLUMNS, band_names, band_powers_db, relative_features
 
 
 def test_band_powers_put_a_sine_in_its_band():
-    t = np.arange(20_480) / 20_000
+    t = np.arange(20_480) / FS
     bands = band_powers_db(welch_psd_db(2.0 * np.sin(2 * np.pi * 1_000 * t))[None, :])[0]
     loudest = band_names()[int(np.argmax(bands))]
     assert loudest == "band_800_1600"
@@ -24,7 +25,7 @@ def _two_channels(n=60, step_at=40, step_db=6.0):
             rows.append({"dataset": dataset, "bearing_id": 1, "channel": 0, "file_index": i,
                          "psd_row": len(spectra) - 1, "rms": 10 ** (db / 20), "peak": 3 * 10 ** (db / 20),
                          "peak_to_peak": 6 * 10 ** (db / 20), "kurtosis": 3.0, "crest_factor": 3.0,
-                         "env_bpfo_db": 7.0, "env_bpfi_db": 7.0, "env_bsf_db": 7.0})
+                         **{column: 7.0 for column in ENVELOPE_COLUMNS}})
     return pd.DataFrame(rows), np.array(spectra)
 
 
@@ -36,7 +37,9 @@ def test_features_are_relative_to_each_channels_baseline():
     quiet = features[(rows["dataset"] == "Set_2") | (rows["file_index"] < 40)]
     assert np.allclose(quiet.to_numpy(), 0.0, atol=1e-6)  # the 10 dB between the channels is gone
     louder = features[(rows["dataset"] == "Set_1") & (rows["file_index"] >= 40)]
-    assert np.allclose(louder[["rms_db", "band_400_800", "band_6400_10000"]], 6.0, atol=1e-6)
+    assert np.allclose(louder[["rms_db", "band_400_800", "band_6400_10240"]], 6.0, atol=1e-6)
+    assert np.allclose(features[["env_bpfo_db", "env_max_db"]], 0.0)  # flat envelope features stay at 0
+    assert not set(ENVELOPE_COLUMNS) & set(features.columns)  # the model sees each defect's strongest band
 
 
 def test_smoothing_only_looks_back():

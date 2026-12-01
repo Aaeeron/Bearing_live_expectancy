@@ -1,21 +1,37 @@
 """Constants for the IMS dataset and the RUL pipeline (values taken from IMS.ipynb)."""
 
-FS = 20_000  # sampling rate, Hz
+# Sampling rate, Hz. The IMS readme says 20 kHz; Gousseau et al. (2016) argue for 20.48 kHz (20,480 samples per
+# one-second file). scripts/check_sampling_rate.py: at 20.48 kHz every clear fault line of the four failures lands
+# within 1.5 % of the geometry's prediction, at 20 kHz the outer-race lines sit 2.1-2.5 % low. (A shaft running
+# 1.3 % slow at 20 kHz would fit as well; no mains hum line settles it. The features only need the lines in place.)
+FS = 20_480
 NPERSEG = 512  # spectrogram window length
 MAX_FREQUENCY = 2_000  # Hz kept in the spectrogram images
 
+# Shaft speed and bearing geometry: Rexnord ZA-2115 double-row bearings (IMS readme)
+SHAFT_HZ = 2_000 / 60
+ROLLERS_PER_ROW = 16
+PITCH_DIAMETER = 2.815  # inch
+ROLLER_DIAMETER = 0.331  # inch
+CONTACT_ANGLE_DEG = 15.17
+
 # Per-file spectrum and envelope features (features.py, tabular.py)
-PSD_NPERSEG = 1024  # Welch segment length of the stored PSD: 513 bins, 19.5 Hz apart, 0-10 kHz
-BAND_EDGES = (25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 10_000)  # Hz, octave bands taken from the PSD
-ENVELOPE_BAND = (1_000, 8_000)  # Hz, band-pass before the Hilbert envelope (impacts excite resonances up here)
-# Defect frequencies of the Rexnord ZA-2115 bearings at 2000 rpm (Qiu et al. 2006), Hz
-DEFECT_FREQUENCIES = {"bpfo": 236.4, "bpfi": 296.9, "bsf": 139.9}
-DEFECT_HARMONICS = 3  # harmonics averaged per defect frequency
-DEFECT_TOLERANCE = 0.04  # search +-4 % around each harmonic: real bearings slip a few percent
+PSD_NPERSEG = 1024  # Welch segment length of the stored PSD: 513 bins, 20 Hz apart, 0-10.24 kHz
+BAND_EDGES = (25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 10_240)  # Hz, octave bands taken from the PSD
+# Bands demodulated for the envelope spectrum. Defect impacts ring structural resonances; for Set_2 the
+# kurtogram picks 6.8-10.2 kHz (Gousseau et al. 2016), so the bands reach up to the Nyquist frequency.
+ENVELOPE_BANDS = ((1_000, 4_000), (4_000, 7_000), (7_000, 10_000))
+# Harmonics of each defect frequency (features.defect_orders) averaged in the envelope spectrum
+DEFECT_HARMONICS = {
+    "bpfo": (2, 3, 4),  # not the fundamental: it is in every Set_2 file from the start (balls passing the sensor)
+    "bpfi": (1, 2, 3, 4),
+    "ball": (1, 2, 3, 4),  # multiples of twice the ball spin frequency: a ball defect hits both races per spin
+}
+DEFECT_TOLERANCE = 0.02  # search +-2 % around each harmonic: slip puts Set_1 B3's inner-race lines 1.5 % high
 
 # Causal per-channel baseline for the feature model (tabular.py). Each channel is compared with its
 # own level over files [BASELINE_START, BASELINE_START + BASELINE_FILES), which are healthy in every test.
-BASELINE_START = 200  # Set_1's vibration level steps up by ~1.4 dB on all channels around file 170
+BASELINE_START = 200  # Set_1's level steps up 1.2-1.6 dB at file 156, after a 148-hour recording gap
 BASELINE_FILES = 200
 
 # Degradation-onset detection on a bearing's RMS trajectory

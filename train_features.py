@@ -30,11 +30,13 @@ SETS = tuple(SPLITS)
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-dir", default="data/rul_features_v1", help="folder with labels.csv and psd_db.npy")
+    parser.add_argument("--data-dir", default="data/rul_features_v2", help="folder with labels.csv and psd_db.npy")
     parser.add_argument("--run-dir", default=None, help="output folder (default: runs/features-<timestamp>)")
     parser.add_argument("--holdout", default="split", choices=["split", *SETS, "all"],
                         help="split: train on Set_1, evaluate Set_2 and Set_3. Set_N: train on the other two "
                              "sets, evaluate Set_N. all: each set in turn")
+    parser.add_argument("--exclude-sets", nargs="+", default=[], choices=SETS, metavar="SET",
+                        help="leave these tests out of training and evaluation, e.g. Set_3 (see RESEARCH.md 1.3)")
     parser.add_argument("--window", type=int, default=10, help="trailing median over this many files (1 = off)")
     parser.add_argument("--degrading-weight", default="1",
                         help="weight of each degrading training row, or 'balanced' (degrading rows carry half the weight)")
@@ -54,10 +56,16 @@ def parse_args(argv=None):
 
 
 def folds(rows, holdout):
-    """[(training mask, {evaluation name: mask})] for the chosen holdout scheme."""
+    """[(training mask, {evaluation name: mask})] for the chosen holdout scheme, over the tests present."""
+    present = [name for name in SETS if (rows["dataset"] == name).any()]
     if holdout == "split":
-        return [(rows["split"] == "train", {"valid": rows["split"] == "valid", "test": rows["split"] == "test"})]
-    held_out = SETS if holdout == "all" else (holdout,)
+        if not (rows["split"] == "train").any():
+            raise SystemExit("--holdout split needs the train split (Set_1)")
+        evaluations = {name: rows["split"] == name for name in ("valid", "test") if (rows["split"] == name).any()}
+        return [(rows["split"] == "train", evaluations)]
+    if holdout != "all" and holdout not in present:
+        raise SystemExit(f"--holdout {holdout}: that test isn't in the data (excluded?)")
+    held_out = present if holdout == "all" else [holdout]
     return [(rows["dataset"] != name, {name: rows["dataset"] == name}) for name in held_out]
 
 
@@ -85,6 +93,24 @@ def summarize(errors):
         "mae_constant_median": mae("all", "constant_median"),
         "errors_by_health_state": errors,
     }
+
+
+def fit(args, features, rows):
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    from bearing_rul.tabular import monotonic_constraints
+
+    model = HistGradientBoostingRegressor(
+        max_iter=args.max_iter,
+        learning_rate=args.learning_rate,
+        max_leaf_nodes=args.max_leaf_nodes,
+        min_samples_leaf=args.min_samples_leaf,
+        l2_regularization=1.0,
+        monotonic_cst=monotonic_constraints(features.columns) if args.monotonic else None,
+        early_stopping=False,
+        random_state=args.seed,
+    )
+    return model.fit(features, rows["target"], sample_weight=sample_weights(rows, args.degrading_weight))
 
 
 def plot_failing_bearings(predictions, path):
@@ -134,16 +160,18 @@ def main(argv=None):
         args.baseline_start, args.baseline_files, args.min_samples_leaf, args.max_iter = 2, 8, 5, 50
         args.run_dir = args.run_dir or "runs/features-smoke"
 
-    from sklearn.ensemble import HistGradientBoostingRegressor
+    import sklearn.ensemble  # noqa: F401  (loads OpenMP, so threadpool_limits below can find it)
+    from threadpoolctl import threadpool_limits
 
     from bearing_rul.data import load_table
     from bearing_rul.metrics import evaluate
-    from bearing_rul.tabular import monotonic_constraints, relative_features
+    from bearing_rul.tabular import relative_features
 
     run_dir = Path(args.run_dir or f"runs/features-{time.strftime('%Y%m%d-%H%M%S')}")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     table = load_table(args.data_dir)
+    table = table[~table["dataset"].isin(args.exclude_sets)]
     psd_db = np.load(Path(args.data_dir) / "psd_db.npy")
     rows, features = relative_features(table, psd_db, args.baseline_start, args.baseline_files, args.window,
                                        relative=not args.absolute)
@@ -152,35 +180,29 @@ def main(argv=None):
           f"{args.baseline_start + args.baseline_files - 1}), {features.shape[1]} features")
 
     results, outputs = {}, []
-    for train_mask, evaluations in folds(rows, args.holdout):
-        train_rows = rows[train_mask]
-        model = HistGradientBoostingRegressor(
-            max_iter=args.max_iter,
-            learning_rate=args.learning_rate,
-            max_leaf_nodes=args.max_leaf_nodes,
-            min_samples_leaf=args.min_samples_leaf,
-            l2_regularization=1.0,
-            monotonic_cst=monotonic_constraints(features.columns) if args.monotonic else None,
-            early_stopping=False,
-            random_state=args.seed,
-        )
-        model.fit(features[train_mask], train_rows["target"], sample_weight=sample_weights(train_rows, args.degrading_weight))
-        constant = float(train_rows["target"].median())
-        trained_on = "+".join(sorted(train_rows["dataset"].unique()))
-
-        for name, mask in evaluations.items():
-            evaluated = rows[mask]
-            predicted = pd.Series(np.clip(model.predict(features[mask]), 0.0, 1.0), index=evaluated.index)
-            results[name] = {"trained_on": trained_on, **summarize(evaluate(evaluated, predicted, constant))}
-            outputs.append(evaluated.assign(predicted=predicted, evaluated_on=name))
+    # One OpenMP thread: on ~20k rows the threads cost more than they save (47 s with 10 threads, 16 s with one).
+    with threadpool_limits(limits=1, user_api="openmp"):
+        for train_mask, evaluations in folds(rows, args.holdout):
+            train_rows = rows[train_mask]
+            model = fit(args, features[train_mask], train_rows)
+            constant = float(train_rows["target"].median())
+            trained_on = "+".join(sorted(train_rows["dataset"].unique()))
+            for name, mask in evaluations.items():
+                evaluated = rows[mask]
+                predicted = pd.Series(np.clip(model.predict(features[mask]), 0.0, 1.0), index=evaluated.index)
+                results[name] = {"trained_on": trained_on, **summarize(evaluate(evaluated, predicted, constant))}
+                outputs.append(evaluated.assign(predicted=predicted, evaluated_on=name))
 
     predictions = pd.concat(outputs)
     keep = ["evaluated_on", "dataset", "bearing_id", "channel", "file_index", "health_state", "is_failing", "target",
             "predicted"]
     predictions[keep].to_csv(run_dir / "predictions.csv", index=False)
     plot_failing_bearings(predictions, run_dir / "predictions.png")
-    metrics = {"results": results, "features": list(features.columns),
-               "args": {key: str(value) for key, value in vars(args).items()}}
+    # The mean over held-out tests; with --holdout split it would mix the validation and test sets.
+    held_out_maes = [result["degrading_mae"] for result in results.values()
+                     if result["degrading_mae"] is not None and args.holdout != "split"]
+    metrics = {"results": results, "mean_degrading_mae": float(np.mean(held_out_maes)) if held_out_maes else None,
+               "features": list(features.columns), "args": {key: str(value) for key, value in vars(args).items()}}
     (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
 
     print(f"\n{'evaluated on':<13}{'trained on':<14}{'degrading MAE':>14}{'constant':>10}{'healthy-phase MAE':>19}"
@@ -188,9 +210,11 @@ def main(argv=None):
     for name, result in results.items():
         cells = [result[key] for key in ("degrading_mae", "degrading_mae_constant_median", "healthy_phase_mae",
                                          "healthy_mae")]
-        model, constant, healthy_phase, healthy = ("-" if value is None else f"{value:.3f}" for value in cells)
-        print(f"{name:<13}{result['trained_on']:<14}{model:>14}{constant:>10}{healthy_phase:>19}{healthy:>13}"
+        degrading, degrading_constant, healthy_phase, healthy = ("-" if v is None else f"{v:.3f}" for v in cells)
+        print(f"{name:<13}{result['trained_on']:<14}{degrading:>14}{degrading_constant:>10}{healthy_phase:>19}{healthy:>13}"
               f"{result['rows']:>8,}")
+    if len(held_out_maes) > 1:
+        print(f"{'mean':<27}{metrics['mean_degrading_mae']:>14.3f}")
     print(f"Run saved to {run_dir}/")
     return metrics
 

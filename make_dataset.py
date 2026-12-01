@@ -4,7 +4,7 @@ On a Colab VM (scripts/colab_rebuild_dataset.py downloads and unpacks the raw
 data to /content/ims_raw, then calls the same code):
     python make_dataset.py --raw-dir /content/ims_raw --out-dir /content/rul_dataset_v2
 Features only, for train_features.py (no PNGs; a few minutes, about 60 MB):
-    python make_dataset.py --raw-dir /content/ims_raw --out-dir /content/rul_features_v1 --no-images
+    python make_dataset.py --raw-dir /content/ims_raw --out-dir /content/rul_features_v2 --no-images
 Recompute only the labels of an existing dataset, e.g. after changing
 bearing_rul/labels.py (seconds; the images are left alone):
     python make_dataset.py --relabel /content/rul_dataset_v2

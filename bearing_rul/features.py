@@ -5,14 +5,18 @@ from scipy.signal import spectrogram, welch
 from scipy.stats import kurtosis
 
 from .config import (
-    DEFECT_FREQUENCIES,
+    CONTACT_ANGLE_DEG,
     DEFECT_HARMONICS,
     DEFECT_TOLERANCE,
-    ENVELOPE_BAND,
+    ENVELOPE_BANDS,
     FS,
     MAX_FREQUENCY,
     NPERSEG,
+    PITCH_DIAMETER,
     PSD_NPERSEG,
+    ROLLER_DIAMETER,
+    ROLLERS_PER_ROW,
+    SHAFT_HZ,
 )
 
 
@@ -66,8 +70,23 @@ def welch_psd_db(signal):
     return 10.0 * np.log10(power + 1e-20)
 
 
-def envelope_spectrum(signal):
-    """Amplitude spectrum of the envelope of the signal's ENVELOPE_BAND: (frequencies, amplitudes).
+def defect_orders():
+    """Defect frequencies of the IMS bearings in shaft orders (multiples of the shaft frequency).
+
+    bpfo and bpfi are the rates at which rollers pass a point on the outer and
+    inner race; ball is twice the ball spin frequency, the rate at which a ball
+    defect strikes a race. At 2000 rpm: 236.4, 296.9 and 279.8 Hz.
+    """
+    ratio = ROLLER_DIAMETER / PITCH_DIAMETER * np.cos(np.radians(CONTACT_ANGLE_DEG))
+    return {
+        "bpfo": ROLLERS_PER_ROW / 2 * (1 - ratio),
+        "bpfi": ROLLERS_PER_ROW / 2 * (1 + ratio),
+        "ball": PITCH_DIAMETER / ROLLER_DIAMETER * (1 - ratio**2),
+    }
+
+
+def envelope_spectra(signal, bands=ENVELOPE_BANDS):
+    """{band: (frequencies, amplitudes)}: amplitude spectrum of the envelope of each frequency band.
 
     A local defect makes the rollers hit it at a fixed rate, and each impact
     rings the structure at kHz frequencies. The envelope of that band repeats
@@ -81,27 +100,38 @@ def envelope_spectrum(signal):
     signal = np.asarray(signal, dtype=np.float64)
     spectrum = np.fft.fft(signal - signal.mean())
     frequencies = np.fft.fftfreq(len(signal), 1.0 / FS)
-    in_band = (frequencies >= ENVELOPE_BAND[0]) & (frequencies <= ENVELOPE_BAND[1])
-    envelope = np.abs(np.fft.ifft(np.where(in_band, 2.0 * spectrum, 0.0)))
-    envelope -= envelope.mean()
-    amplitudes = np.abs(np.fft.rfft(envelope * np.hanning(len(envelope))))
-    return np.fft.rfftfreq(len(envelope), 1.0 / FS), amplitudes
+    window = np.hanning(len(signal))
+    envelope_frequencies = np.fft.rfftfreq(len(signal), 1.0 / FS)
+    spectra = {}
+    for low, high in bands:
+        in_band = (frequencies >= low) & (frequencies <= high)
+        envelope = np.abs(np.fft.ifft(np.where(in_band, 2.0 * spectrum, 0.0)))
+        envelope -= envelope.mean()
+        spectra[(low, high)] = (envelope_frequencies, np.abs(np.fft.rfft(envelope * window)))
+    return spectra
+
+
+def envelope_column(defect, band):
+    """Column name of one defect's envelope feature in one band, e.g. env_bpfo_7_10k_db."""
+    return f"env_{defect}_{band[0] // 1000}_{band[1] // 1000}k_db"
 
 
 def envelope_features(signal):
-    """For each defect frequency: how far its harmonics stand out of the envelope spectrum, in dB.
+    """How far each defect's harmonics stand out of each band's envelope spectrum, in dB.
 
-    The value is the mean of the largest amplitude near each of the first
-    DEFECT_HARMONICS harmonics, relative to the median amplitude between 10 Hz
-    and 1 kHz. Noise alone gives about 6-9 dB; a defect line adds to that.
+    The value is the mean of the largest amplitude near each harmonic in
+    DEFECT_HARMONICS, relative to the median amplitude between 10 Hz and
+    1.5 kHz. Noise alone gives about 6-9 dB; a defect line adds to that.
     """
-    frequencies, amplitudes = envelope_spectrum(signal)
-    floor = np.median(amplitudes[(frequencies >= 10) & (frequencies <= 1_000)]) + 1e-20
+    orders = defect_orders()
     features = {}
-    for name, f0 in DEFECT_FREQUENCIES.items():
-        peaks = []
-        for k in range(1, DEFECT_HARMONICS + 1):
-            near = (frequencies >= k * f0 * (1 - DEFECT_TOLERANCE)) & (frequencies <= k * f0 * (1 + DEFECT_TOLERANCE))
-            peaks.append(amplitudes[near].max() if near.any() else floor)
-        features[f"env_{name}_db"] = float(20.0 * np.log10(np.mean(peaks) / floor))
+    for band, (frequencies, amplitudes) in envelope_spectra(signal).items():
+        floor = np.median(amplitudes[(frequencies >= 10) & (frequencies <= 1_500)]) + 1e-20
+        for defect, harmonics in DEFECT_HARMONICS.items():
+            peaks = []
+            for k in harmonics:
+                target = k * orders[defect] * SHAFT_HZ
+                near = np.abs(frequencies - target) <= DEFECT_TOLERANCE * target
+                peaks.append(amplitudes[near].max() if near.any() else floor)
+            features[envelope_column(defect, band)] = float(20.0 * np.log10(np.mean(peaks) / floor))
     return features

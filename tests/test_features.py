@@ -1,12 +1,21 @@
 import numpy as np
+import pytest
 
-from bearing_rul.features import calculate_features, create_spectrogram, envelope_features, psd_frequencies, welch_psd_db
+from bearing_rul.config import FS, MAX_FREQUENCY, NPERSEG, SHAFT_HZ
+from bearing_rul.features import (
+    calculate_features,
+    create_spectrogram,
+    defect_orders,
+    envelope_features,
+    psd_frequencies,
+    welch_psd_db,
+)
 
 
 def test_spectrogram_shape_for_a_full_snapshot():
-    # 20,480 points at 20 kHz: 52 frequency bins up to 2 kHz, 79 time frames
+    # 20,480 points: one bin per FS / NPERSEG Hz up to MAX_FREQUENCY, 79 half-overlapping time frames
     spec = create_spectrogram(np.random.default_rng(0).standard_normal(20_480))
-    assert spec.shape == (52, 79)
+    assert spec.shape == (int(MAX_FREQUENCY // (FS / NPERSEG)) + 1, 79)
 
 
 def test_features_of_a_sine():
@@ -17,30 +26,43 @@ def test_features_of_a_sine():
     assert abs(features["kurtosis"] - 1.5) < 1e-2
 
 
-def _impacts(rate_hz, n=20_480, fs=20_000, resonance_hz=3_000):
-    """Decaying 3 kHz bursts at a fixed rate: what a local bearing defect does to the signal."""
+def test_defect_frequencies_match_the_published_values():
+    # Rexnord ZA-2115 at 2000 rpm: BPFO 236.4 Hz, BPFI 296.9 Hz, 2 x BSF 279.8 Hz
+    hz = {defect: order * SHAFT_HZ for defect, order in defect_orders().items()}
+    assert hz == pytest.approx({"bpfo": 236.4, "bpfi": 296.9, "ball": 279.8}, abs=0.1)
+
+
+def _impacts(rate_hz, resonance_hz=3_000, n=20_480):
+    """Decaying bursts at a fixed rate ringing a resonance: what a local bearing defect does to the signal."""
     x = np.zeros(n)
-    ring = np.exp(-np.arange(200) / 20) * np.sin(2 * np.pi * resonance_hz * np.arange(200) / fs)
-    for start in (np.arange(0, n / fs, 1 / rate_hz) * fs).astype(int):
+    ring = np.exp(-np.arange(200) / 20) * np.sin(2 * np.pi * resonance_hz * np.arange(200) / FS)
+    for start in (np.arange(0, n / FS, 1 / rate_hz) * FS).astype(int):
         m = min(n - start, len(ring))
         x[start:start + m] += ring[:m]
     return x / x.std()
 
 
-def test_envelope_finds_an_outer_race_defect_before_the_rms_moves():
+def _strongest_band(features):
+    """Each defect's value in its strongest envelope band."""
+    return {defect: max(v for k, v in features.items() if k.startswith(f"env_{defect}_")) for defect in defect_orders()}
+
+
+@pytest.mark.parametrize("defect", ["bpfo", "bpfi", "ball"])
+@pytest.mark.parametrize("resonance_hz", [3_000, 8_500])
+def test_envelope_names_the_defect_before_the_rms_moves(defect, resonance_hz):
     noise = np.random.default_rng(0).standard_normal(20_480)
-    quiet = envelope_features(noise)
+    quiet = _strongest_band(envelope_features(noise))
     assert all(value < 10 for value in quiet.values())
 
-    signal = noise + 0.3 * _impacts(236.4)  # BPFO; raises the RMS by only 4 %
+    signal = noise + 0.3 * _impacts(defect_orders()[defect] * SHAFT_HZ, resonance_hz)  # RMS up only ~4 %
     assert np.sqrt(np.mean(signal**2)) / np.sqrt(np.mean(noise**2)) < 1.05
-    defect = envelope_features(signal)
-    assert defect["env_bpfo_db"] > quiet["env_bpfo_db"] + 5
-    assert defect["env_bpfo_db"] > max(defect["env_bpfi_db"], defect["env_bsf_db"]) + 5
+    found = _strongest_band(envelope_features(signal))
+    assert found[defect] > quiet[defect] + 5
+    assert found[defect] > max(value for other, value in found.items() if other != defect) + 5
 
 
 def test_welch_psd_puts_a_sine_at_its_frequency():
-    t = np.arange(20_480) / 20_000
+    t = np.arange(20_480) / FS
     psd = welch_psd_db(np.sin(2 * np.pi * 1_000 * t))
     assert psd.shape == (513,)
     assert abs(psd_frequencies()[np.argmax(psd)] - 1_000) < 20

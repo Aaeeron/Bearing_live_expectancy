@@ -14,13 +14,14 @@ median over the last `window` files of its channel, which only looks back.
 import numpy as np
 import pandas as pd
 
-from .config import BAND_EDGES, BASELINE_FILES, BASELINE_START, DEFECT_FREQUENCIES
-from .features import psd_frequencies
+from .config import BAND_EDGES, BASELINE_FILES, BASELINE_START, DEFECT_HARMONICS, ENVELOPE_BANDS
+from .features import envelope_column, psd_frequencies
 
 CHANNEL_KEY = ["dataset", "bearing_id", "channel"]
 LEVEL_COLUMNS = ("rms", "peak", "peak_to_peak")  # amplitudes, compared in dB
 SHAPE_COLUMNS = ("kurtosis", "crest_factor")  # dimensionless, compared as differences
-ENVELOPE_COLUMNS = tuple(f"env_{name}_db" for name in DEFECT_FREQUENCIES)  # already in dB
+# One envelope feature per defect and band, already in dB. The model sees each defect's strongest band.
+ENVELOPE_COLUMNS = tuple(envelope_column(defect, band) for band in ENVELOPE_BANDS for defect in DEFECT_HARMONICS)
 
 
 def band_names(edges=BAND_EDGES):
@@ -41,6 +42,10 @@ def band_powers_db(psd_db, edges=BAND_EDGES):
 
 def raw_features(table, psd_db):
     """Per-row features on comparable scales (dB or dimensionless), before the baseline is removed."""
+    missing = [column for column in ENVELOPE_COLUMNS if column not in table]
+    if missing:
+        raise ValueError(f"labels.csv lacks {missing[0]} and {len(missing) - 1} more envelope columns: it was built "
+                         "by an older version of features.py. Rebuild it with make_dataset.py --no-images.")
     raw = pd.DataFrame(index=table.index)
     for column in LEVEL_COLUMNS:
         raw[f"{column}_db"] = 20.0 * np.log10(table[column].to_numpy(dtype=np.float64) + 1e-12)
@@ -57,34 +62,36 @@ def relative_features(table, psd_db, baseline_start=BASELINE_START, baseline_fil
     """(rows, features): every raw feature minus its channel's baseline median, smoothed over `window` files.
 
     rows is the part of table after the baseline window; features has one
-    column per feature on the same index, plus env_max_db (the strongest of
-    the defect frequencies, whatever the type of defect). relative=False keeps
-    the raw values (same rows and smoothing), to measure what the baseline buys.
+    column per level, shape and band feature on the same index, one per defect
+    type (its strongest envelope band) and env_max_db (the strongest defect,
+    whatever its type). relative=False keeps the raw values (same rows and
+    smoothing), to measure what the baseline buys.
     """
     raw = raw_features(table, psd_db)
     channel = pd.MultiIndex.from_frame(table[CHANNEL_KEY])
     file_index = table["file_index"].to_numpy()
     in_window = (file_index >= baseline_start) & (file_index < baseline_start + baseline_files)
 
-    relative_to = 0.0
+    features = raw
     if relative:
-        reference = raw[in_window].groupby(channel[in_window]).median().reindex(channel)
-        if reference.isna().any().any():
+        baseline = raw[in_window].groupby(channel[in_window]).median().reindex(channel)
+        if baseline.isna().any().any():
             raise ValueError(f"Some channels have no rows in files [{baseline_start}, {baseline_start + baseline_files})")
-        relative_to = reference.to_numpy()
-    relative = raw - relative_to
+        features = raw - baseline.to_numpy()
 
     if window > 1:
         order = np.lexsort((file_index, *[table[key].to_numpy() for key in reversed(CHANNEL_KEY)]))
-        ordered = relative.iloc[order]
-        smoothed = ordered.groupby(channel[order], sort=False).transform(
+        smoothed = features.iloc[order].groupby(channel[order], sort=False).transform(
             lambda series: series.rolling(window, min_periods=1).median()
         )
-        relative = smoothed.reindex(relative.index)
+        features = smoothed.reindex(features.index)
 
-    relative["env_max_db"] = relative[list(ENVELOPE_COLUMNS)].max(axis=1)
+    for defect in DEFECT_HARMONICS:
+        features[f"env_{defect}_db"] = features[[envelope_column(defect, band) for band in ENVELOPE_BANDS]].max(axis=1)
+    features["env_max_db"] = features[[f"env_{defect}_db" for defect in DEFECT_HARMONICS]].max(axis=1)
+    features = features.drop(columns=list(ENVELOPE_COLUMNS))
     keep = file_index >= baseline_start + baseline_files
-    return table.loc[keep], relative.loc[keep]
+    return table.loc[keep], features.loc[keep]
 
 
 def monotonic_constraints(feature_names):

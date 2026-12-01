@@ -10,7 +10,7 @@
    overwritten. With --no-drive the zip stays on the VM for `colab download`.
 
     cd /content/proj && python scripts/colab_rebuild_dataset.py --name rul_dataset_v2
-    cd /content/proj && python scripts/colab_rebuild_dataset.py --name rul_features_v1 --no-images --no-drive
+    cd /content/proj && python scripts/colab_rebuild_dataset.py --name rul_features_v2 --no-images --no-drive
 """
 
 import argparse
