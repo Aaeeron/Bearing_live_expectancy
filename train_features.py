@@ -40,6 +40,8 @@ def parse_args(argv=None):
     parser.add_argument("--window", type=int, default=10, help="trailing median over this many files (1 = off)")
     parser.add_argument("--degrading-weight", default="1",
                         help="weight of each degrading training row, or 'balanced' (degrading rows carry half the weight)")
+    parser.add_argument("--balance-tests", action="store_true",
+                        help="weight training rows so every test counts the same (Set_3 has 10x Set_2's rows)")
     parser.add_argument("--monotonic", action=argparse.BooleanOptionalAction, default=False,
                         help="predicted RUL may only fall as a level, band or envelope feature rises")
     parser.add_argument("--absolute", action="store_true",
@@ -69,13 +71,17 @@ def folds(rows, holdout):
     return [(rows["dataset"] != name, {name: rows["dataset"] == name}) for name in held_out]
 
 
-def sample_weights(rows, degrading_weight):
+def sample_weights(rows, degrading_weight, balance_tests=False):
     degrading = (rows["health_state"] == "degrading").to_numpy()
     if degrading_weight == "balanced":
         weight = (~degrading).sum() / max(degrading.sum(), 1)
     else:
         weight = float(degrading_weight)
-    return np.where(degrading, weight, 1.0)
+    weights = np.where(degrading, weight, 1.0)
+    if balance_tests:  # every test gets the same total weight
+        totals = pd.Series(weights, index=rows.index).groupby(rows["dataset"]).transform("sum").to_numpy()
+        weights = weights / totals * weights.sum() / rows["dataset"].nunique()
+    return weights
 
 
 def summarize(errors):
@@ -110,7 +116,8 @@ def fit(args, features, rows):
         early_stopping=False,
         random_state=args.seed,
     )
-    return model.fit(features, rows["target"], sample_weight=sample_weights(rows, args.degrading_weight))
+    return model.fit(features, rows["target"],
+                     sample_weight=sample_weights(rows, args.degrading_weight, args.balance_tests))
 
 
 def plot_failing_bearings(predictions, path):

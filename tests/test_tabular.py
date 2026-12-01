@@ -49,3 +49,14 @@ def test_smoothing_only_looks_back():
     files = rows.loc[rows["dataset"] == "Set_1", "file_index"].to_numpy()
     assert np.allclose(rms[files < 42], 0.0)  # a centred window would show the step from file 38
     assert np.allclose(rms[files >= 42], 6.0)  # three of the last five files are past the step
+
+
+def test_balanced_tests_carry_equal_weight():
+    from train_features import sample_weights
+
+    rows = pd.DataFrame({"dataset": ["Set_1"] * 2 + ["Set_3"] * 8,
+                         "health_state": ["degrading", "healthy"] + ["healthy"] * 7 + ["degrading"]})
+    weights = sample_weights(rows, "2", balance_tests=True)
+    per_test = pd.Series(weights).groupby(rows["dataset"]).sum()
+    assert np.allclose(per_test, per_test.mean()) and np.isclose(weights.sum(), 2 + 1 + 7 + 2)
+    assert np.isclose(weights[0], 2 * weights[1])  # the degrading weight still applies within a test
