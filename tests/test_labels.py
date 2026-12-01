@@ -1,6 +1,50 @@
 import numpy as np
+import pandas as pd
 
-from bearing_rul.labels import assign_labels, detect_onset, find_onsets, rul_from_onset
+from bearing_rul.labels import assign_labels, detect_onset, find_onsets, label_records, rul_from_onset, smooth
+
+
+def test_smoothing_does_not_drag_the_ends_down():
+    # np.convolve(mode="same") used to zero-pad, giving 0.6 and 0.8 at each end
+    assert np.allclose(smooth(np.ones(20)), 1.0)
+
+
+def _failing_and_healthy_frame(n=60, onset_at=40):
+    """Set_2 rows: bearing 1 (failed) ramps up after onset_at, bearing 2 stays flat."""
+    rng = np.random.default_rng(3)
+    rows = []
+    for bearing in (1, 2):
+        rms = 1.0 + 0.01 * rng.standard_normal(n)
+        if bearing == 1:
+            rms[onset_at:] += np.linspace(0.5, 3.0, n - onset_at)
+        rows += [
+            {"dataset": "Set_2", "bearing_id": bearing, "file_index": i, "rms": r,
+             "is_failing": bearing == 1, "number_of_files": n, "normalized_rul": 0.5}
+            for i, r in enumerate(rms)
+        ]
+    return pd.DataFrame(rows)
+
+
+def test_label_records_survives_a_csv_round_trip(tmp_path):
+    frame = _failing_and_healthy_frame()
+    last_failing = frame.index[frame["bearing_id"] == 1][-1]
+    frame.loc[last_failing, "rms"] = 0.001  # sensor went silent at failure
+    frame.to_csv(tmp_path / "labels.csv", index=False)
+    labelled, onsets = label_records(pd.read_csv(tmp_path / "labels.csv"), log=lambda *_: None)
+
+    assert set(onsets) == {("Set_2", 1)} and 38 <= onsets[("Set_2", 1)] <= 42
+    failing = labelled[labelled["bearing_id"] == 1].sort_values("file_index")
+    assert failing["normalized_rul"].iloc[0] == 1.0 and failing["normalized_rul"].iloc[-1] == 0.0
+    assert (labelled.loc[labelled["bearing_id"] == 2, "health_state"] == "healthy").all()
+    assert labelled["sensor_dropout"].sum() == 1 and labelled.loc[last_failing, "sensor_dropout"]
+
+
+def test_onset_ignores_a_short_burst_of_spikes_and_a_tiny_drift():
+    rms = 1.0 + 0.005 * np.random.default_rng(5).standard_normal(300)
+    rms[100:104] += 0.5  # burst of spikes, like Set_1 B4 around file 955
+    rms[150:] += 0.03  # 3 % drift, like Set_3 B3 around file 3500
+    rms[260:] += np.linspace(0.3, 2.0, 40)  # real degradation
+    assert 258 <= detect_onset(rms) <= 262
 
 
 def test_rul_is_flat_until_onset_then_linear():

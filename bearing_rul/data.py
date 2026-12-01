@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from .config import DRIVE_ROOT, SPLITS
+from .labels import FEATURE_COLUMNS, label_records
 
 # Prefixes found in labels.csv files written by the notebook (absolute paths)
 OLD_PREFIXES = ("/content/rul_dataset", f"{DRIVE_ROOT}/rul_dataset")
@@ -28,17 +29,25 @@ def resolve_image_path(image_path, data_dir):
     return path
 
 
-def load_labels(data_dir, rul_cap=0.7):
-    """Read and check data_dir/labels.csv; return (train_df, valid_df, test_df).
+def load_table(data_dir, relabel=True):
+    """data_dir/labels.csv with current labels and a split column, minus the sensor-dropout rows.
 
-    The training target is the piecewise-linear RUL: normalized_rul capped at
-    rul_cap, then rescaled to [0, 1]. It is stored in the "target" column;
-    normalized_rul keeps the original label.
+    With relabel (the default) the labels are recomputed from the per-row
+    features using the current labels.py, so a dataset zip built with older
+    labelling code can't silently train on stale labels. A labels.csv without
+    those features (the notebook's old format) keeps its stored labels.
     """
     data_dir = Path(data_dir)
     df = pd.read_csv(data_dir / "labels.csv")
+    if relabel and set(FEATURE_COLUMNS) <= set(df.columns):
+        df, _ = label_records(df)
+        print("Labels recomputed from the stored features with the current bearing_rul/labels.py")
+    if "sensor_dropout" in df.columns and df["sensor_dropout"].astype(bool).any():
+        dropout = df["sensor_dropout"].astype(bool)
+        print(f"Dropping {int(dropout.sum())} rows recorded after the sensor went silent")
+        df = df.loc[~dropout].reset_index(drop=True)
 
-    missing = {"image_path", "dataset", "normalized_rul"} - set(df.columns)
+    missing = {"dataset", "normalized_rul"} - set(df.columns)
     if missing:
         raise ValueError(f"Missing columns in labels.csv: {sorted(missing)}")
 
@@ -49,6 +58,22 @@ def load_labels(data_dir, rul_cap=0.7):
     df["normalized_rul"] = pd.to_numeric(df["normalized_rul"], errors="coerce")
     if df["normalized_rul"].isna().any() or not df["normalized_rul"].between(0.0, 1.0).all():
         raise ValueError("normalized_rul must be numeric and inside [0, 1].")
+    return df
+
+
+def load_labels(data_dir, rul_cap=1.0, relabel=True):
+    """The CNN's rows: load_table plus image paths and a target; returns (train_df, valid_df, test_df).
+
+    The training target ("target" column) is normalized_rul capped at rul_cap
+    and rescaled to [0, 1]. The onset labels already stay at 1.0 until
+    degradation starts, so the default cap of 1.0 leaves them as they are. A
+    lower cap only makes sense for the old labels that fall linearly from the
+    first file; on onset labels it would also flatten the start of every
+    degradation phase.
+    """
+    df = load_table(data_dir, relabel=relabel)
+    if "image_path" not in df.columns:
+        raise ValueError(f"{data_dir}/labels.csv has no image_path column: built with --no-images?")
     df["target"] = np.minimum(df["normalized_rul"], rul_cap) / rul_cap
 
     df["image_path"] = [resolve_image_path(p, data_dir) for p in df["image_path"]]
@@ -65,8 +90,14 @@ def load_labels(data_dir, rul_cap=0.7):
 
 
 def make_rul_dataset(frame, img_size=(224, 224), batch_size=32, training=False, cache=True, seed=42,
-                     shuffle_buffer=2048):
-    """Batched (image, target) pairs; images scaled to [0, 1], light augmentation when training."""
+                     shuffle_buffer=2048, augment=False):
+    """Batched (image, target) pairs with images scaled to [0, 1].
+
+    augment adds random brightness and contrast to training images. It is off
+    by default: on a colour-mapped spectrogram those shifts mimic a change in
+    vibration energy of roughly 10-15 dB, about the size of the change that
+    degradation itself causes, so they blur the signal the model needs.
+    """
     import tensorflow as tf  # imported here so load_labels works (and tests run) without TensorFlow
 
     ds = tf.data.Dataset.from_tensor_slices(
@@ -82,7 +113,7 @@ def make_rul_dataset(frame, img_size=(224, 224), batch_size=32, training=False, 
 
     def normalize(image, target):
         image = tf.cast(image, tf.float32) / 255.0
-        if training:
+        if training and augment:
             image = tf.image.random_brightness(image, max_delta=0.1)
             image = tf.image.random_contrast(image, lower=0.8, upper=1.2)
             image = tf.clip_by_value(image, 0.0, 1.0)

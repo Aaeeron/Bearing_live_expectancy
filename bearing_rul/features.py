@@ -1,10 +1,19 @@
-"""Condition-monitoring features and spectrograms for one vibration snapshot."""
+"""Condition-monitoring features, spectra and spectrograms for one vibration snapshot."""
 
 import numpy as np
-from scipy.signal import spectrogram
+from scipy.signal import spectrogram, welch
 from scipy.stats import kurtosis
 
-from .config import FS, MAX_FREQUENCY, NPERSEG
+from .config import (
+    DEFECT_FREQUENCIES,
+    DEFECT_HARMONICS,
+    DEFECT_TOLERANCE,
+    ENVELOPE_BAND,
+    FS,
+    MAX_FREQUENCY,
+    NPERSEG,
+    PSD_NPERSEG,
+)
 
 
 def calculate_features(signal):
@@ -39,3 +48,60 @@ def create_spectrogram(signal):
     )
     power_db = 10.0 * np.log10(power + 1e-12)
     return power_db[frequencies <= MAX_FREQUENCY, :]
+
+
+def psd_frequencies():
+    """Frequencies (Hz) of the values welch_psd_db returns."""
+    return np.fft.rfftfreq(PSD_NPERSEG, 1.0 / FS)
+
+
+def welch_psd_db(signal):
+    """Power spectral density in dB over 0-10 kHz (Welch, PSD_NPERSEG // 2 + 1 values).
+
+    A snapshot is one second at constant speed, so the spectrogram's 79 time
+    frames are 79 noisy estimates of the same spectrum; Welch averages them.
+    """
+    _, power = welch(np.asarray(signal, dtype=np.float64), fs=FS, nperseg=PSD_NPERSEG,
+                     noverlap=PSD_NPERSEG // 2, scaling="density")
+    return 10.0 * np.log10(power + 1e-20)
+
+
+def envelope_spectrum(signal):
+    """Amplitude spectrum of the envelope of the signal's ENVELOPE_BAND: (frequencies, amplitudes).
+
+    A local defect makes the rollers hit it at a fixed rate, and each impact
+    rings the structure at kHz frequencies. The envelope of that band repeats
+    at the impact rate, so the defect shows up as a line at its defect
+    frequency, even while it is far too weak to change the RMS.
+
+    Band-pass and Hilbert transform are done in one step: keeping only the
+    band's positive frequencies (doubled) of the FFT gives the analytic signal
+    of the band-passed snapshot, whose magnitude is the envelope.
+    """
+    signal = np.asarray(signal, dtype=np.float64)
+    spectrum = np.fft.fft(signal - signal.mean())
+    frequencies = np.fft.fftfreq(len(signal), 1.0 / FS)
+    in_band = (frequencies >= ENVELOPE_BAND[0]) & (frequencies <= ENVELOPE_BAND[1])
+    envelope = np.abs(np.fft.ifft(np.where(in_band, 2.0 * spectrum, 0.0)))
+    envelope -= envelope.mean()
+    amplitudes = np.abs(np.fft.rfft(envelope * np.hanning(len(envelope))))
+    return np.fft.rfftfreq(len(envelope), 1.0 / FS), amplitudes
+
+
+def envelope_features(signal):
+    """For each defect frequency: how far its harmonics stand out of the envelope spectrum, in dB.
+
+    The value is the mean of the largest amplitude near each of the first
+    DEFECT_HARMONICS harmonics, relative to the median amplitude between 10 Hz
+    and 1 kHz. Noise alone gives about 6-9 dB; a defect line adds to that.
+    """
+    frequencies, amplitudes = envelope_spectrum(signal)
+    floor = np.median(amplitudes[(frequencies >= 10) & (frequencies <= 1_000)]) + 1e-20
+    features = {}
+    for name, f0 in DEFECT_FREQUENCIES.items():
+        peaks = []
+        for k in range(1, DEFECT_HARMONICS + 1):
+            near = (frequencies >= k * f0 * (1 - DEFECT_TOLERANCE)) & (frequencies <= k * f0 * (1 + DEFECT_TOLERANCE))
+            peaks.append(amplitudes[near].max() if near.any() else floor)
+        features[f"env_{name}_db"] = float(20.0 * np.log10(np.mean(peaks) / floor))
+    return features

@@ -1,13 +1,16 @@
 """Train the RUL CNN on spectrogram images and evaluate it on the test split (Set_3).
 
-On Colab (dataset unzipped to /content/rul_dataset):
+On Colab (dataset unzipped to /content/rul_dataset_v2):
     python train.py --run-dir runs/<name>
 Smoke test on synthetic data (about a minute on a laptop CPU):
     python train.py --smoke
 
 A run writes model.keras, history.csv, test_predictions.csv and metrics.json
-to --run-dir. metrics.json includes the MAE of always predicting the training
-median, so every result can be compared against a model that learned nothing.
+to --run-dir. Most test rows come from bearings that never failed, so the
+overall MAE mostly measures how well the model says "healthy". metrics.json
+also breaks the error down by health_state, each next to the error of always
+predicting the training median. The "degrading" rows show whether the model
+can predict remaining life at all.
 """
 
 import argparse
@@ -19,12 +22,14 @@ from pathlib import Path
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-dir", default="/content/rul_dataset", help="folder with labels.csv and images/")
+    parser.add_argument("--data-dir", default="/content/rul_dataset_v2", help="folder with labels.csv and images/")
     parser.add_argument("--run-dir", default=None, help="output folder (default: runs/<timestamp>)")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--img-size", type=int, default=224)
-    parser.add_argument("--rul-cap", type=float, default=0.7, help="piecewise-linear cap on normalized RUL")
+    parser.add_argument("--rul-cap", type=float, default=1.0,
+                        help="cap normalized RUL here and rescale; only useful for labels without an onset")
+    parser.add_argument("--augment", action="store_true", help="random brightness/contrast on training images")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--patience", type=int, default=8, help="early-stopping patience in epochs")
     parser.add_argument("--seed", type=int, default=42)
@@ -48,9 +53,11 @@ def main(argv=None):
     run_dir = Path(args.run_dir or f"runs/{time.strftime('%Y%m%d-%H%M%S')}")
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    import pandas as pd
     import tensorflow as tf
 
     from bearing_rul.data import load_labels, make_rul_dataset
+    from bearing_rul.metrics import evaluate
     from bearing_rul.model import build_rul_cnn_v2
 
     tf.keras.utils.set_random_seed(args.seed)
@@ -61,7 +68,8 @@ def main(argv=None):
     print(f"train {len(train_df)} | valid {len(valid_df)} | test {len(test_df)} images")
 
     img_size = (args.img_size, args.img_size)
-    train_ds = make_rul_dataset(train_df, img_size, args.batch_size, training=True, seed=args.seed)
+    train_ds = make_rul_dataset(train_df, img_size, args.batch_size, training=True, seed=args.seed,
+                                augment=args.augment)
     valid_ds = make_rul_dataset(valid_df, img_size, args.batch_size)
     test_ds = make_rul_dataset(test_df, img_size, args.batch_size, cache=False)
 
@@ -86,28 +94,38 @@ def main(argv=None):
     history = model.fit(train_ds, validation_data=valid_ds, epochs=args.epochs, callbacks=callbacks, verbose=2)
 
     best_model = tf.keras.models.load_model(model_path)
-    test_metrics = best_model.evaluate(test_ds, return_dict=True, verbose=2)
-    predictions = best_model.predict(test_ds, verbose=0).reshape(-1)
+    test_loss = best_model.evaluate(test_ds, return_dict=True, verbose=2)["loss"]  # Huber + L2 penalty
+    predictions = pd.Series(best_model.predict(test_ds, verbose=0).reshape(-1), index=test_df.index)
 
     test_out = test_df.copy()
     test_out["predicted_target"] = predictions
     test_out["absolute_error"] = (test_out["target"] - predictions).abs()
     test_out.to_csv(run_dir / "test_predictions.csv", index=False)
 
-    baseline_mae = float((test_df["target"] - train_df["target"].median()).abs().mean())
+    constant = float(train_df["target"].median())
+    errors = evaluate(test_df, predictions, constant)
+    degrading = errors.get("degrading", {})
     metrics = {
-        "test_huber_loss": float(test_metrics["loss"]),
-        "test_mae": float(test_metrics["mae"]),
-        "test_rmse": float(test_metrics["rmse"]),
-        "test_mae_unscaled": float(test_metrics["mae"]) * args.rul_cap,
-        "baseline_mae_constant_median": baseline_mae,
+        "test_mae": errors["all"]["model"]["mae"],
+        "test_rmse": errors["all"]["model"]["rmse"],
+        "baseline_mae_constant_median": errors["all"]["constant_median"]["mae"],
+        "degrading_mae": degrading.get("model", {}).get("mae"),
+        "degrading_mae_constant_median": degrading.get("constant_median", {}).get("mae"),
+        "test_loss_incl_l2": float(test_loss),
+        "errors_by_health_state": errors,
         "epochs_trained": len(history.history["loss"]),
         "args": {key: str(value) for key, value in vars(args).items()},
     }
+    labelled = pd.concat([train_df, valid_df, test_df])
+    if "health_state" in labelled:
+        onsets = labelled[labelled["health_state"] == "degrading"].groupby(["dataset", "bearing_id"])["file_index"]
+        metrics["onsets"] = {f"{dataset} B{bearing}": int(index) for (dataset, bearing), index in onsets.min().items()}
     (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
 
-    print(f"\nTest MAE {metrics['test_mae']:.4f} (scaled target) vs. constant-median baseline {baseline_mae:.4f}")
-    print(f"Test MAE x rul_cap = {metrics['test_mae_unscaled']:.4f} in normalized-RUL units")
+    print(f"\nTest MAE {metrics['test_mae']:.4f} vs. constant {constant:.2f}: {metrics['baseline_mae_constant_median']:.4f}")
+    if metrics["degrading_mae"] is not None:
+        print(f"Degrading rows ({degrading['model']['n']}): MAE {metrics['degrading_mae']:.4f} "
+              f"vs. constant: {metrics['degrading_mae_constant_median']:.4f}")
     print(f"Run saved to {run_dir}/")
 
 

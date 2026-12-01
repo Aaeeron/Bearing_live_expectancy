@@ -10,8 +10,10 @@ import pandas as pd
 
 from .config import (
     BASELINE_FRACTION,
+    DROPOUT_FRACTION,
     FAILING_BEARINGS,
     FALLBACK_FRACTION,
+    MIN_RELATIVE_RISE,
     ONSET_K,
     PERSISTENCE,
     SMOOTH_WINDOW,
@@ -19,20 +21,34 @@ from .config import (
 
 
 def smooth(rms):
-    """Moving average over SMOOTH_WINDOW files, to suppress isolated spikes."""
+    """Centered rolling median over SMOOTH_WINDOW files.
+
+    A median ignores bursts of spikes (Set_1 B4 has a cluster around file 955
+    that a mean turned into a false onset). The ends use only the values that
+    exist; np.convolve(mode="same") used to pad with zeros, dragging the first
+    and last values toward 0.
+    """
     rms = np.asarray(rms, dtype=np.float64)
     if SMOOTH_WINDOW <= 1:
         return rms
-    kernel = np.ones(SMOOTH_WINDOW) / SMOOTH_WINDOW
-    return np.convolve(rms, kernel, mode="same")
+    return pd.Series(rms).rolling(SMOOTH_WINDOW, center=True, min_periods=1).median().to_numpy()
 
 
 def onset_threshold(rms_smooth):
-    """Length of the healthy-baseline window and the alarm threshold."""
+    """Length of the healthy-baseline window and the alarm threshold.
+
+    The baseline uses the median and MAD instead of mean and std: Set_1 has a
+    step in vibration level around file 150 and Set_1 B4 has isolated spikes,
+    and both inflated the std enough to hide B3's degradation until 98% of
+    life. The minimum relative rise keeps a very quiet baseline (Set_3) from
+    flagging a tiny drift as degradation, which put Set_3 B3's onset at 56%
+    although its RMS only starts rising at about 94%.
+    """
     n_base = max(5, int(len(rms_smooth) * BASELINE_FRACTION))
     baseline = rms_smooth[:n_base]
-    sigma = float(np.std(baseline)) + 1e-12
-    return n_base, float(np.mean(baseline)) + ONSET_K * sigma
+    median = float(np.median(baseline))
+    robust_sigma = 1.4826 * float(np.median(np.abs(baseline - median))) + 1e-12
+    return n_base, max(median + ONSET_K * robust_sigma, median * (1 + MIN_RELATIVE_RISE))
 
 
 def detect_onset(rms_series):
@@ -97,7 +113,7 @@ def assign_labels(records, rms_trajectories, onsets):
         key: rul_from_onset(max(rms_trajectories[key]) + 1, onset) for key, onset in onsets.items()
     }
     for rec in records:
-        key = (rec["dataset"], rec["bearing_id"])
+        key = (rec["dataset"], int(rec["bearing_id"]))
         if rec["is_failing"] and key in curves:
             fi = rec["file_index"]
             rec["normalized_rul"] = float(curves[key][fi])
@@ -108,3 +124,40 @@ def assign_labels(records, rms_trajectories, onsets):
             rec["rul_measurements"] = np.nan
             rec["health_state"] = "healthy"
     return records
+
+
+# Per-row columns that labelling needs; build_dataset writes all of them to labels.csv.
+FEATURE_COLUMNS = ("dataset", "bearing_id", "file_index", "rms", "is_failing", "number_of_files")
+
+
+def rms_trajectories_from_frame(frame):
+    """{(dataset, bearing_id): {file_index: [rms per channel]}} from one-row-per-file-x-channel data."""
+    trajectories = {}
+    for (dataset, bearing_id, file_index), rms in frame.groupby(["dataset", "bearing_id", "file_index"])["rms"]:
+        trajectories.setdefault((dataset, int(bearing_id)), {})[int(file_index)] = rms.tolist()
+    return trajectories
+
+
+def label_records(frame, log=print):
+    """Recompute the labels of a features frame with the current labelling code.
+
+    Labels depend only on per-row features (RMS etc.), never on the images,
+    so changing the labelling doesn't require regenerating any spectrogram.
+    Returns (labelled copy of frame, {(dataset, bearing_id): onset file index}).
+    """
+    missing = set(FEATURE_COLUMNS) - set(frame.columns)
+    if missing:
+        raise ValueError(f"Can't relabel: missing columns {sorted(missing)}")
+    trajectories = rms_trajectories_from_frame(frame)
+    onsets = find_onsets(trajectories, log=log)
+    labelled = pd.DataFrame(assign_labels(frame.to_dict("records"), trajectories, onsets))
+
+    # The last file or two of Set_2 and Set_3 are near-silent (sensor or rig stopped at
+    # failure). Flag them so they aren't used as "RUL 0 looks like silence" examples.
+    baseline = {}
+    for key, per_file in trajectories.items():
+        traj = bearing_trajectory(per_file)
+        baseline[key] = float(np.median(traj[: max(5, int(len(traj) * BASELINE_FRACTION))]))
+    reference = np.array([baseline[(d, int(b))] for d, b in zip(labelled["dataset"], labelled["bearing_id"])])
+    labelled["sensor_dropout"] = labelled["rms"].to_numpy() < DROPOUT_FRACTION * reference
+    return labelled, onsets
